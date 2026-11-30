@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0e131e">
+<title>雪地写字</title>
+<style>
+  html,body{margin:0;height:100%;background:#0e131e;overflow:hidden;}
+  body{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+       font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+       display:flex;align-items:center;justify-content:center;}
+  /* 画幅：竖屏 / 方 / 宽，尺寸由 JS 定 */
+  #stage{position:relative;box-shadow:0 0 0 3px #20283a,0 12px 34px rgba(0,0,0,.6);}
+  #scene{display:block;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges;}
+
+  /* ---------- 顶部标题 ---------- */
+  #top{position:fixed;left:0;top:0;padding:calc(env(safe-area-inset-top,0px) + 14px) 18px 0;pointer-events:none;}
+  #title{font-size:21px;font-weight:800;letter-spacing:7px;color:#eef4f9;
+         text-shadow:2px 2px 0 #0d1220,4px 4px 0 rgba(13,18,32,.45);}
+  #sub{margin-top:6px;font-size:10.5px;letter-spacing:2.5px;color:#9dabc0;
+       text-shadow:1px 1px 0 rgba(13,18,32,.85);}
+
+  /* ---------- 提示 ---------- */
+  #hint{position:fixed;left:0;right:0;top:44%;text-align:center;pointer-events:none;
+        font-size:12.5px;letter-spacing:3px;color:#8d9db4;transition:opacity .9s ease;opacity:1;}
+  #hint.gone{opacity:0;}
+
+  /* ---------- 底部按钮 ---------- */
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:7px;justify-content:center;
+       padding:0 8px calc(env(safe-area-inset-bottom,0px) + 14px);}
+  .btn{font-family:inherit;font-size:12px;font-weight:700;letter-spacing:1px;color:#20283a;
+       background:#e8eff7;border:3px solid #20283a;box-shadow:3px 3px 0 #20283a;
+       padding:8px 10px;border-radius:0;cursor:pointer;transition:none;white-space:nowrap;}
+  .btn:active{transform:translate(3px,3px);box-shadow:0 0 0 #20283a;}
+  .btn.ghost{background:#ccd9e9;}
+
+  /* ---------- 收起界面后留下的小点 ---------- */
+  #peek{position:fixed;right:8px;top:calc(env(safe-area-inset-top,0px) + 8px);width:26px;height:26px;
+        border:0;background:transparent;color:#8fa0b8;font-size:17px;line-height:26px;text-align:center;
+        opacity:.5;cursor:pointer;display:none;}
+  body.clean #top,body.clean #bar,body.clean #hint,body.clean #stage{box-shadow:none;}
+  body.clean #top,body.clean #bar,body.clean #hint{display:none;}
+  body.clean #peek{display:block;}
+
+  @media (max-height:560px){ #title{font-size:17px} #sub{display:none} .btn{padding:6px 8px;font-size:11px} }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="scene"></canvas></div>
+
+<div id="top">
+  <div id="title">雪 地</div>
+  <div id="sub">用手指在雪上写字，雪会慢慢盖回来</div>
+</div>
+<div id="hint">在雪上划一下</div>
+<div id="bar">
+  <button class="btn" id="bFresh">落雪</button>
+  <button class="btn ghost" id="bSnow">雪·中</button>
+  <button class="btn ghost" id="bRatio">满屏</button>
+  <button class="btn ghost" id="bSave">存图</button>
+</div>
+<button id="peek" title="显示按钮">⋯</button>
+
+<script>
+(function () {
+  'use strict';
+
+  var cvs = document.getElementById('scene');
+  var stage = document.getElementById('stage');
+  var ctx = cvs.getContext('2d', { alpha: false });
+
+  /* ---------- 画幅 ---------- */
+  var RATIOS = [
+    { key: 'p', name: '满屏', a: 0,      save: 1440 },
+    { key: 's', name: '方',   a: 1,      save: 1200 },
+    { key: 'l', name: '宽',   a: 16 / 9, save: 1920 }
+  ];
+  var curRatio = 0;
+
+  function sizeStage() {
+    var vw = window.innerWidth, vh = window.innerHeight;
+    var r = RATIOS[curRatio], w, h;
+    if (r.key === 'p') {
+      w = vw; h = vh;                      /* 满屏：跟手机屏幕一样，当壁纸刚好 */
+    } else if (r.key === 's') {
+      w = h = Math.min(vw, vh);
+    } else {
+      w = vw; h = w / r.a;
+      if (h > vh) { h = vh; w = h * r.a; }
+    }
+    stage.style.width = Math.round(w) + 'px';
+    stage.style.height = Math.round(h) + 'px';
+  }
+
+  /* ---------- 画布与格子 ---------- */
+  var W = 0, H = 0, cellW = 1;
+  var img = null, buf32 = null, base32 = null;
+  var snow = null, gpack = null;
+  var snowTop = 0, hz = 0;
+
+  var P = function (r, g, b) { return (255 << 24) | (b << 16) | (g << 8) | r; };
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+  function hash(x, y) {
+    var n = (x | 0) * 374761393 + (y | 0) * 668265263;
+    n = (n ^ (n >> 13)) * 1274126177;
+    return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+  }
+
+  /* ---------- 雪的色阶 ---------- */
+  var LUT_N = 128;
+  var lutR = new Uint8Array(LUT_N + 1), lutG = new Uint8Array(LUT_N + 1), lutB = new Uint8Array(LUT_N + 1);
+  var STOPS = [
+    [0.00, 54, 64, 80],
+    [0.18, 84, 99, 122],
+    [0.36, 118, 136, 160],
+    [0.56, 156, 174, 196],
+    [0.74, 194, 210, 229],
+    [0.90, 224, 235, 246],
+    [1.00, 247, 252, 255]
+  ];
+  (function () {
+    for (var i = 0; i <= LUT_N; i++) {
+      var s = i / LUT_N, k = 0;
+      while (k < STOPS.length - 2 && s > STOPS[k + 1][0]) k++;
+      var a = STOPS[k], b = STOPS[k + 1];
+      var t = (s - a[0]) / (b[0] - a[0]);
+      lutR[i] = a[1] + (b[1] - a[1]) * t;
+      lutG[i] = a[2] + (b[2] - a[2]) * t;
+      lutB[i] = a[3] + (b[3] - a[3]) * t;
+    }
+  })();
+
+  /* ---------- 底板 ---------- */
+  function buildBase() {
+    var x, y, skyBot = hz + 14;
+
+    for (y = 0; y < skyBot; y++) {
+      var t = y / skyBot;
+      var r = lerp(22, 96, t * t), g = lerp(28, 96, t * t), b = lerp(46, 122, t * t);
+      for (x = 0; x < W; x++) base32[y * W + x] = P(r | 0, g | 0, b | 0);
+    }
+
+    for (var s = 0; s < 34; s++) {
+      var sx = (hash(s, 3) * W) | 0, sy = (hash(s, 9) * hz * 0.78) | 0;
+      var br = 116 + hash(s, 5) * 84;
+      base32[sy * W + sx] = P(br * 0.96, br * 0.97, br);
+      if (hash(s, 11) > 0.84 && sx + 1 < W) base32[sy * W + sx + 1] = P(br * 0.62, br * 0.66, br * 0.74);
+    }
+
+    var mx = W * 0.755, my = hz * 0.38, mr = Math.max(4, H * 0.028);
+    for (y = (my - mr * 2.8) | 0; y < my + mr * 2.8; y++) {
+      for (x = (mx - mr * 2.8) | 0; x < mx + mr * 2.8; x++) {
+        if (x < 0 || x >= W || y < 0 || y >= skyBot) continue;
+        var d = Math.sqrt((x - mx) * (x - mx) + (y - my) * (y - my));
+        if (d <= mr) {
+          var cr = hash(x, y) > 0.86 ? 26 : 0;
+          base32[y * W + x] = P(247 - cr, 245 - cr, 226 - cr * 0.5);
+        } else if (d < mr * 2.6) {
+          var a = Math.pow(1 - (d - mr) / (mr * 1.6), 2) * 0.22;
+          var p = base32[y * W + x];
+          var pr = p & 255, pg = (p >> 8) & 255, pb = (p >> 16) & 255;
+          base32[y * W + x] = P(pr + (252 - pr) * a, pg + (250 - pg) * a, pb + (234 - pb) * a);
+        }
+      }
+    }
+
+    ridge(hz - 10, 3.2, 1.1, P(96, 110, 134));
+    hill(hz - 2, 4.2, 0.7, P(238, 245, 252), P(182, 197, 216));
+    hill(hz + 5, 3.0, 3.5, P(244, 249, 255), P(206, 218, 233));
+
+    function ridge(baseY, amp, phase, col) {
+      for (x = 0; x < W; x++) {
+        var crest = baseY + Math.sin(x * 0.042 + phase) * amp + Math.sin(x * 0.013 + phase) * amp * 0.9;
+        var yt = Math.round(crest / 3) * 3;
+        for (y = yt; y < skyBot; y++) base32[y * W + x] = col;
+      }
+    }
+    function hill(baseY, amp, phase, cTop, cBody) {
+      for (x = 0; x < W; x++) {
+        var crest = baseY + Math.sin(x * 0.048 + phase) * amp + Math.sin(x * 0.016 + phase * 2.1) * amp * 0.7;
+        var yt = Math.round(crest / 3) * 3;
+        for (y = yt; y < skyBot; y++) base32[y * W + x] = (y - yt < 3) ? cTop : cBody;
+      }
+    }
+
+    drawCabin(Math.round(W * 0.47), hz + 8, W / 150);
+
+    var trees = [0.05, 0.13, 0.20, 0.30, 0.38, 0.63, 0.72, 0.84, 0.93];
+    for (var ti = 0; ti < trees.length; ti++) {
+      var tx = (trees[ti] * W) | 0;
+      var th = 10 + ((hash(ti, 21) * 8) | 0);
+      var baseLine = hz + 5 + ((hash(ti, 31) * 3) | 0);
+      drawPine(tx, baseLine, th, hash(ti, 51) > 0.5);
+    }
+
+    function drawCabin(cx, baseY, k) {
+      var w = Math.max(7, Math.round(8 * k)), h = Math.max(5, Math.round(6 * k));
+      var x0 = cx - (w >> 1);
+      for (var yy = 0; yy < h; yy++) {
+        for (var xx = 0; xx < w; xx++) {
+          var px = x0 + xx, py = baseY - h + yy;
+          if (px < 0 || px >= W || py < 0 || py >= skyBot) continue;
+          var c = P(96, 68, 48);
+          if (yy % 2 === 1) c = P(82, 57, 40);
+          if (xx === 0 || xx === w - 1) c = P(74, 52, 36);
+          base32[py * W + px] = c;
+        }
+      }
+      for (var ry = 0; ry < 2; ry++) {
+        for (var rx = -2; rx < w + 2 - Math.abs(ry); rx++) {
+          var px2 = x0 + rx, py2 = baseY - h - 1 + ry;
+          if (px2 < 0 || px2 >= W || py2 < 0 || py2 >= skyBot) continue;
+          base32[py2 * W + px2] = ry === 0 ? P(248, 252, 255) : P(226, 236, 247);
+        }
+      }
+      var wx = x0 + Math.round(w * 0.30), wy = baseY - h + Math.max(1, Math.round(h * 0.34));
+      for (var a2 = 0; a2 < 2; a2++) for (var b2 = 0; b2 < 2; b2++) {
+        if (wx + a2 < W && wy + b2 < skyBot) base32[(wy + b2) * W + wx + a2] = P(255, 206, 136);
+      }
+      for (var hx = -2; hx < 4; hx++) for (var hy = -2; hy < 4; hy++) {
+        var pxx = wx + hx, pyy = wy + hy;
+        if (pxx < 0 || pxx >= W || pyy < 0 || pyy >= skyBot) continue;
+        var dd = Math.sqrt(hx * hx + hy * hy);
+        if (dd > 1.4 && dd < 3.4) {
+          var pp = base32[pyy * W + pxx];
+          var qr = pp & 255, qg = (pp >> 8) & 255, qb = (pp >> 16) & 255;
+          var aa = (1 - (dd - 1.4) / 2) * 0.28;
+          base32[pyy * W + pxx] = P(qr + (255 - qr) * aa, qg + (206 - qg) * aa + (255 - qg) * aa * 0.3, qb + (140 - qb) * aa * 0.5);
+        }
+      }
+      var dx2 = x0 + w - Math.max(3, Math.round(w * 0.34));
+      for (var dy2 = baseY - Math.max(2, Math.round(h * 0.5)); dy2 < baseY; dy2++) {
+        if (dx2 >= 0 && dx2 < W && dy2 >= 0 && dy2 < skyBot) base32[dy2 * W + dx2] = P(58, 40, 30);
+      }
+      for (var sm = 0; sm < 4; sm++) {
+        var sx2 = x0 + w - 2 + ((sm % 2 === 0) ? 0 : 1);
+        var sy3 = baseY - h - 3 - sm;
+        if (sx2 >= 0 && sx2 < W && sy3 >= 0 && sy3 < skyBot) base32[sy3 * W + sx2] = P(150, 160, 178);
+      }
+    }
+
+    function drawPine(tx, baseLine, th, lit) {
+      for (var k = 0; k < 3; k++) {
+        var topY = baseLine - th + Math.round(k * th * 0.26);
+        var hgt = Math.round(th * 0.46);
+        var wMax = 2.2 + k * 2.4;
+        for (var yy = 0; yy < hgt; yy++) {
+          var py = topY + yy;
+          if (py < 0 || py >= skyBot) continue;
+          var hw = Math.round((yy / hgt) * wMax);
+          for (var dx = -hw; dx <= hw; dx++) {
+            var px = tx + dx;
+            if (px < 0 || px >= W) continue;
+            var col = P(34, 43, 58);
+            if (lit && yy < 2 && Math.abs(dx) < hw) col = P(206, 219, 234);
+            base32[py * W + px] = col;
+          }
+        }
+      }
+      for (var st = 0; st < 3; st++) {
+        var sy2 = baseLine + st;
+        if (sy2 < skyBot) base32[sy2 * W + tx] = P(26, 33, 45);
+      }
+      if (hash(tx, 61) > 0.42 && baseLine - ((th * 0.4) | 0) >= 0) {
+        base32[(baseLine - ((th * 0.4) | 0)) * W + tx] = P(255, 202, 132);
+      }
+    }
+  }
+
+  function buildGround() {
+    for (var y = snowTop; y < H; y++) {
+      for (var x = 0; x < W; x++) {
+        var n = hash(x * 3 + 7, y * 5 + 11);
+        var n2 = hash(x * 7 + 19, y * 3 + 23);
+        var r = 74, g = 84, b = 100;
+        if (n > 0.91) { r = 54; g = 63; b = 78; }
+        else if (n < 0.045) { r = 108; g = 92; b = 68; }
+        else if (n2 > 0.74) { r = 84; g = 94; b = 110; }
+        gpack[y * W + x] = P(r, g, b);
+      }
+    }
+  }
+
+  /* ---------- 布局 ---------- */
+  function layout(fillAnim) {
+    sizeStage();
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+
+    W = clamp(Math.round(sw / 2.15), 100, 230);
+    cellW = sw / W;
+    H = clamp(Math.round(sh / cellW), 90, 560);
+
+    cvs.width = W;
+    cvs.height = H;
+
+    img = ctx.createImageData(W, H);
+    buf32 = new Uint32Array(img.data.buffer);
+    base32 = new Uint32Array(W * H);
+    snow = new Float32Array(W * H);
+    gpack = new Uint32Array(W * H);
+
+    hz = Math.round(H * 0.20);
+    snowTop = hz + 14;
+
+    buildBase();
+    buildGround();
+
+    for (var i = 0; i < snow.length; i++) snow[i] = (i >= snowTop * W) ? 1 : 0;
+
+    makeSparkles();
+    makeFlakes();
+    fillFront = fillAnim ? snowTop : -1;
+  }
+
+  var sparkles = [];
+  function makeSparkles() {
+    sparkles = [];
+    var n = Math.round(W * 0.7);
+    for (var k = 0; k < n; k++) {
+      var x = (hash(k, 71) * W) | 0;
+      var y = snowTop + ((hash(k, 73) * (H - snowTop)) | 0);
+      sparkles.push({ i: y * W + x, ph: hash(k, 79) * 6.28, sp: 0.5 + hash(k, 83) * 1.5 });
+    }
+  }
+
+  /* ---------- 雪花 ---------- */
+  var flakes = [];
+  var snowLevel = 1;
+  var FLAKE_COUNT = [30, 58, 100];
+  var FLAKE_SPEED = [1.0, 1.3, 1.7];
+  var REFILL = [0.004, 0.006, 0.009];
+
+  function newFlake(atTop) {
+    return {
+      x: Math.random() * W,
+      y: atTop ? -2 - Math.random() * 8 : Math.random() * H,
+      vy: (7 + Math.random() * 11) * FLAKE_SPEED[snowLevel],
+      vx: (Math.random() - 0.5) * 4,
+      ph: Math.random() * 6.28,
+      size: Math.random() < 0.55 ? 2 : 1,
+      warm: false
+    };
+  }
+  function makeFlakes() {
+    flakes = [];
+    for (var k = 0; k < FLAKE_COUNT[snowLevel]; k++) flakes.push(newFlake(false));
+  }
+  function resizeFlakes() {
+    while (flakes.length < FLAKE_COUNT[snowLevel]) flakes.push(newFlake(true));
+    if (flakes.length > FLAKE_COUNT[snowLevel]) flakes.length = FLAKE_COUNT[snowLevel];
+  }
+
+  /* ---------- 挖雪 ---------- */
+  var R = 4.4;
+  function stamp(cx, cy, strength) {
+    var r = R;
+    var x0 = Math.floor(cx - r * 1.45), x1 = Math.ceil(cx + r * 1.45);
+    var y0 = Math.floor(cy - r * 1.45), y1 = Math.ceil(cy + r * 1.45);
+    for (var y = y0; y <= y1; y++) {
+      if (y < snowTop || y >= H) continue;
+      for (var x = x0; x <= x1; x++) {
+        if (x < 0 || x >= W) continue;
+        var dx = x - cx, dy = y - cy;
+        var d = Math.sqrt(dx * dx + dy * dy) / r;
+        var i = y * W + x;
+        if (d < 1) {
+          var f = 1 - d * d;
+          snow[i] -= strength * f * f;
+          if (snow[i] < 0) snow[i] = 0;
+        } else if (d < 1.45) {
+          snow[i] += strength * 0.30 * (1 - (d - 1) / 0.45);
+          if (snow[i] > 1) snow[i] = 1;
+        }
+      }
+    }
+  }
+
+  /* ---------- 指针 ---------- */
+  var down = false, lastX = null, lastY = null, curX = 0, curY = 0;
+  var hintEl = document.getElementById('hint');
+  var hintGone = false;
+
+  function toCell(ev) {
+    var rect = stage.getBoundingClientRect();
+    var p = ev.touches ? ev.touches[0] : ev;
+    return {
+      x: (p.clientX - rect.left) / rect.width * W,
+      y: (p.clientY - rect.top) / rect.height * H
+    };
+  }
+  function hideHint() {
+    if (hintGone) return;
+    hintGone = true;
+    hintEl.classList.add('gone');
+  }
+
+  function onDown(ev) {
+    ev.preventDefault();
+    var c = toCell(ev);
+    down = true; lastX = c.x; lastY = c.y; curX = c.x; curY = c.y;
+    stamp(c.x, c.y, 0.34);
+    hideHint();
+  }
+  function onMove(ev) {
+    if (!down) return;
+    ev.preventDefault();
+    var c = toCell(ev);
+    var dx = c.x - lastX, dy = c.y - lastY;
+    var dist = Math.sqrt(dx * dx + dy * dy);
+    var steps = Math.max(1, Math.ceil(dist / 0.7));
+    var amt = 0.52 / Math.pow(steps, 0.72);
+    for (var s = 1; s <= steps; s++) stamp(lastX + dx * s / steps, lastY + dy * s / steps, amt);
+    lastX = c.x; lastY = c.y; curX = c.x; curY = c.y;
+  }
+  function onUp() { down = false; lastX = null; lastY = null; }
+
+  cvs.addEventListener('pointerdown', onDown);
+  cvs.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+  cvs.addEventListener('touchstart', function (e) { e.preventDefault(); }, { passive: false });
+  cvs.addEventListener('touchmove', function (e) { e.preventDefault(); }, { passive: false });
+
+  var fillFront = -1;
+
+  /* ---------- 主循环 ---------- */
+  var last = performance.now();
+  var timeAcc = 0;
+
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    timeAcc += dt;
+
+    if (down && lastX !== null) stamp(curX, curY, 1.1 * dt);
+
+    if (fillFront >= 0) {
+      var speed = (H - snowTop) / 0.7;
+      var prev = fillFront;
+      fillFront += speed * dt;
+      var yFrom = Math.max(snowTop, Math.floor(prev));
+      var yTo = Math.min(H, Math.ceil(fillFront));
+      for (var y = yFrom; y < yTo; y++) for (var x = 0; x < W; x++) snow[y * W + x] = 1;
+      if (fillFront >= H) fillFront = -1;
+    }
+
+    buf32.set(base32);
+
+    var refill = REFILL[snowLevel] * dt;
+
+    for (var yy = snowTop; yy < H; yy++) {
+      var row = yy * W;
+      var wave = (Math.sin(yy * 0.052 + 1.3) * 0.5 + Math.sin(yy * 0.017) * 0.5) + Math.sin(yy * 0.009 + 2.2) * 0.9;
+      for (var xx = 0; xx < W; xx++) {
+        var i = row + xx;
+        var s = snow[i];
+
+        if (s < 1 && refill > 0) {
+          /* 雪先抹平表面、再慢慢填满深沟：浅划痕秒糊，深沟留成浅浅的凹痕很久 */
+          var def = 1 - s;
+          var nz = 0.70 + hash(xx, yy) * 0.60;
+          s += refill * 1.86 * Math.sqrt(def) * nz + refill * 0.22;
+          if (s > 1) s = 1;
+          snow[i] = s;
+        }
+
+        var sq = Math.round(s * 7) / 7;
+        var idx = (sq * LUT_N) | 0;
+        if (idx > LUT_N) idx = LUT_N;
+        var r = lutR[idx], g = lutG[idx], b = lutB[idx];
+
+        if (s < 0.14) {
+          var g2 = gpack[i];
+          var t2 = 1 - s / 0.14;
+          r = r + ((g2 & 255) - r) * t2 * 0.75;
+          g = g + (((g2 >> 8) & 255) - g) * t2 * 0.75;
+          b = b + (((g2 >> 16) & 255) - b) * t2 * 0.75;
+        }
+
+        var sL = xx > 0 ? snow[i - 1] : s;
+        var sR = xx < W - 1 ? snow[i + 1] : s;
+
+        var lit = 1 + (sL - sR) * 1.15;
+        if (s > 0.88 && (sL < 0.82 || sR < 0.82)) { r += 16; g += 15; b += 12; }
+
+        lit *= 0.975 + hash(xx, yy) * 0.05;
+        lit *= 1 + wave * 0.018;
+
+        var nr = r * lit, ng = g * lit, nb = b * lit;
+        buf32[i] = (255 << 24) |
+          ((nb > 255 ? 255 : nb < 0 ? 0 : nb) | 0) << 16 |
+          (((ng > 255 ? 255 : ng < 0 ? 0 : ng) | 0) << 8) |
+          ((nr > 255 ? 255 : nr < 0 ? 0 : nr) | 0);
+      }
+    }
+
+    for (var si = 0; si < sparkles.length; si++) {
+      var sp = sparkles[si];
+      if (snow[sp.i] < 0.9) continue;
+      var tw = Math.sin(timeAcc * sp.sp + sp.ph);
+      if (tw < 0.80) continue;
+      var amp = (tw - 0.80) / 0.20;
+      var base = buf32[sp.i];
+      var br2 = base & 255, bg2 = (base >> 8) & 255, bb2 = (base >> 16) & 255;
+      buf32[sp.i] = (255 << 24) |
+        (((bb2 + (255 - bb2) * amp) | 0) << 16) |
+        (((bg2 + (255 - bg2) * amp) | 0) << 8) |
+        ((br2 + (255 - br2) * amp) | 0);
+    }
+
+    for (var fi = 0; fi < flakes.length; fi++) {
+      var f = flakes[fi];
+      f.y += f.vy * dt;
+      f.x += (f.vx + Math.sin(timeAcc * 1.3 + f.ph) * 5) * dt;
+      if (f.y > H + 1 || f.x < -3 || f.x > W + 3) { flakes[fi] = newFlake(true); continue; }
+
+      var fx = f.x | 0, fy = f.y | 0;
+      if (fx < 0 || fx >= W || fy < 0 || fy >= H) continue;
+      var ci = fy * W + fx;
+
+      if (fy >= snowTop) { snow[ci] += 0.005; if (snow[ci] > 1) snow[ci] = 1; }
+
+      var col = f.warm ? P(255, 232, 198) : P(252, 254, 255);
+      if (fy > 0 && fy - 1 < snowTop) buf32[ci - W] = f.warm ? P(222, 202, 176) : P(206, 220, 238);
+      buf32[ci] = col;
+      if (f.size === 2 && fx + 1 < W && fy + 1 < H) {
+        buf32[ci + 1] = col;
+        buf32[ci + W] = col;
+        buf32[ci + W + 1] = col;
+      }
+    }
+
+    ctx.putImageData(img, 0, 0);
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- 按钮 ---------- */
+  document.getElementById('bFresh').addEventListener('click', function () {
+    fillFront = snowTop;
+    for (var i = 0; i < sparkles.length; i++) sparkles[i].ph = Math.random() * 6.28;
+  });
+
+  var SNOW_TXT = ['雪·小', '雪·中', '雪·大'];
+  document.getElementById('bSnow').addEventListener('click', function () {
+    snowLevel = (snowLevel + 1) % 3;
+    this.textContent = SNOW_TXT[snowLevel];
+    resizeFlakes();
+  });
+
+  var bRatio = document.getElementById('bRatio');
+  bRatio.addEventListener('click', function () {
+    curRatio = (curRatio + 1) % RATIOS.length;
+    bRatio.textContent = RATIOS[curRatio].name;
+    layout(true);
+  });
+
+  document.getElementById('bSave').addEventListener('click', function () {
+    var r = RATIOS[curRatio];
+    var outW, outH;
+    if (r.key === 'p') { outW = 1440; outH = Math.round(1440 * cvs.height / cvs.width); }
+    else if (r.key === 's') { outW = outH = 1200; }
+    else { outW = 1920; outH = 1080; }
+    var out = document.createElement('canvas');
+    out.width = outW; out.height = outH;
+    var octx = out.getContext('2d');
+    octx.imageSmoothingEnabled = false;
+    octx.drawImage(cvs, 0, 0, out.width, out.height);
+    out.toBlob(function (blob) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = '雪地-' + RATIOS[curRatio].name + '-' + Date.now() + '.png';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    }, 'image/png');
+  });
+
+  /* 双击画面收起界面（存图/当壁纸用） */
+  cvs.addEventListener('dblclick', function () {
+    document.body.classList.add('clean');
+  });
+  document.getElementById('peek').addEventListener('click', function () {
+    document.body.classList.remove('clean');
+  });
+
+  /* ---------- 启动 ---------- */
+  layout(false);
+  requestAnimationFrame(function (t) { last = t; frame(t); });
+
+  var rt = null;
+  window.addEventListener('resize', function () {
+    clearTimeout(rt);
+    rt = setTimeout(function () { layout(true); }, 240);
+  });
+
+  setTimeout(hideHint, 8000);
+})();
+</script>
+</body>
+</html>
