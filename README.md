@@ -13,4 +13,4 @@
 ## 说明
 单文件网页，没有任何外部依赖、没有外链字体和图片，双击 `index.html` 就能打开。
 
-线上版：https://4mhwcr8gx1xy0.doubao.link/app/app_17k2kqmwz2g
+直接打开就能玩：https://zer03alt.github.io/yanyan-snow-writing/
